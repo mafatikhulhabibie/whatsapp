@@ -1,0 +1,475 @@
+const { validationResult, body, query } = require('express-validator');
+const SessionsDatabase = require('../database/sessions.db.js');
+const SessionConnection = require('../../WAServer/session.js');
+const Client = require('../../WAServer/Client/Client.js');
+const { commands, actSessionCommands, getSessionCommands,loadCommands } = require('../config/commands.js');
+const workflowsDatabase = require('../database/workflows.db.js');
+const WorkflowJobsDatabase = require('../database/workflow-jobs.db.js');
+const messageTemplateDatabase = require('../database/message-template.db.js');
+class ApiController extends SessionsDatabase {
+    constructor() {
+        super();
+    }
+
+    async index(req, res) {
+        res.json({ message: 'Server Running!' });
+    }
+
+    async qrcode(req, res) {
+        const api_key = req.query.api_key || req.body?.api_key;
+        if (!api_key) {
+            return res.status(400).json({ status: false, message: 'API key is required.' });
+        }
+
+        try {
+            const dbsession = await this.findApiKey(api_key);
+            if (!dbsession) return res.status(400).json({ status: false, message: 'Invalid API Key.' });
+
+            const socket = req.app.get('socket');
+            const qr = await new SessionConnection(socket).getSessionQr(dbsession.id);
+            const session = await new SessionConnection(socket).getSession(dbsession.id);
+
+            if (qr) {
+                return res.status(200).json({
+                    status: true,
+                    session_id: dbsession.id,
+                    qr
+                });
+            }
+
+            if (session && dbsession.status === 'CONNECTED') {
+                return res.status(200).json({
+                    status: true,
+                    session_id: dbsession.id,
+                    connected: true,
+                    message: 'Session already connected.'
+                });
+            }
+
+            return res.status(404).json({
+                status: false,
+                session_id: dbsession.id,
+                message: 'QR code is not available yet. Generate/reconnect the session first.'
+            });
+        } catch (e) {
+            return res.status(400).json({ status: false, message: 'Failed to get QR code.' });
+        }
+    }
+
+    async pairPhone(req, res) {
+        const result = validationResult(req);
+        if (!result.isEmpty()) {
+            return res.status(400).json({
+                status: false,
+                message: 'Invalid request.',
+                errors: result.array()
+            });
+        }
+
+        const { api_key, phone } = req.body;
+        const normalizedPhone = String(phone).replace(/\D/g, '');
+        if (!normalizedPhone) {
+            return res.status(400).json({ status: false, message: 'Invalid phone number.' });
+        }
+
+        try {
+            const dbsession = await this.findApiKey(api_key);
+            if (!dbsession) return res.status(400).json({ status: false, message: 'Invalid API Key.' });
+            if (dbsession.status === 'CONNECTED') {
+                return res.status(200).json({
+                    status: true,
+                    session_id: dbsession.id,
+                    connected: true,
+                    message: 'Session already connected.'
+                });
+            }
+
+            const socket = req.app.get('socket');
+            const sessionConnection = new SessionConnection(socket);
+            let session = await sessionConnection.getSession(dbsession.id);
+
+            if (!session) {
+                await sessionConnection.createSession(dbsession.id);
+                session = await this.waitForSession(sessionConnection, dbsession.id);
+            }
+
+            if (!session || typeof session.requestPairingCode !== 'function') {
+                return res.status(400).json({
+                    status: false,
+                    message: 'Pairing is not available yet. Please retry in a few seconds.'
+                });
+            }
+
+            const pairing_code = await session.requestPairingCode(normalizedPhone);
+            return res.status(200).json({
+                status: true,
+                session_id: dbsession.id,
+                phone: normalizedPhone,
+                pairing_code
+            });
+        } catch (e) {
+            return res.status(400).json({
+                status: false,
+                message: e?.message || 'Failed to generate pairing code.'
+            });
+        }
+    }
+
+    async sendMessage(req, res) {
+        const { receiver, data } = req.body;
+        const asolo = await this.asolo(req, res);
+        if (!asolo.status) return res.status(400).json(asolo);
+        try {
+            let client = new Client(asolo.session, receiver);
+            if (!await client.isWhatsapp(receiver)) return res.status(400).json({ status: false, message: 'Invalid WhatsApp number.' });
+            await client.sendText(data.message).then(() => {
+                return res.status(200).json({ status: true, message: 'Message sent.' });
+            }).catch(() => {
+                return res.status(400).json({ status: false, message: 'Failed to send message.' });
+            });
+        } catch (e) {
+            return res.status(400).json({ status: false, message: 'Failed to send message.' });
+        }
+    }
+
+    async sendMedia(req, res) {
+        const { receiver, data, waiting } = req.body
+        const asolo = await this.asolo(req, res);
+        if (!asolo.status) return res.status(400).json(asolo);
+        try {
+            let client = new Client(asolo.session, receiver);
+            if (!await client.isWhatsapp(receiver)) return res.status(400).json({ status: false, message: 'Invalid WhatsApp number.' });
+            var opts = { file: { mimetype: `${data.media_type}` } };
+            if (waiting) {
+                setTimeout(async () => {
+                    await client.sendMedia(data.url, data.caption, opts)
+                }, waiting);
+
+                return res.status(200).json({ status: true, message: 'Media is being sent.' });
+            } else {
+                await client.sendMedia(data.url, data.caption, opts).then(() => {
+                    return res.status(200).json({ status: true, message: 'Media sent.' });
+                }).catch((e) => {
+                    return res.status(400).json({ status: false, message: 'Failed to send media.' });
+                });
+            }
+        } catch (e) {
+            return res.status(400).json({ status: false, message: 'Failed to send media.' });
+        }
+    }
+
+    async sendButton(req, res) {
+        const { receiver, data } = req.body
+        const asolo = await this.asolo(req, res);
+        if (!asolo.status) return res.status(400).json(asolo);
+        try {
+            let client = new Client(asolo.session, receiver);
+            if (!await client.isWhatsapp(receiver)) return res.status(400).json({ status: false, message: 'Invalid WhatsApp number.' });
+            await client.sendButton({
+                image_url: data.image_url,
+                text: data.message,
+                footer: data.footer,
+                buttons: data.buttons
+            }).then(() => {
+                return res.status(200).json({ status: true, message: 'Button sent.' });
+            }).catch((e) => {
+                return res.status(400).json({ status: false, message: 'Failed to send button.', error: e });
+            });
+        } catch (e) {
+            return res.status(400).json({ status: false, message: 'Failed to send button.', error: e });
+        }
+    }
+
+    async sendListButton(req, res) {
+        const { receiver, data } = req.body
+        const asolo = await this.asolo(req, res);
+        if (!asolo.status) return res.status(400).json(asolo);
+        try {
+            let client = new Client(asolo.session, receiver);
+            if (!await client.isWhatsapp(receiver)) return res.status(400).json({ status: false, message: 'Invalid WhatsApp number.' });
+            await client.sendListButton({
+                image_url: data.image_url,
+                title: data.title,
+                text: data.message,
+                footer: data.footer,
+                button_text: data.buttonText,
+                sections: data.sections
+            }).then(() => {
+                return res.status(200).json({ status: true, message: 'List Message sent.' });
+            }).catch((e) => {
+                return res.status(400).json({ status: false, message: 'Failed to send List Message.' });
+            });
+        } catch (e) {
+            return res.status(400).json({ status: false, message: 'Failed to send List Message.' });
+        }
+    }
+
+    async fetchGroup(req, res) {
+        const asolo = await this.asolo(req, res);
+        if (!asolo.status) return res.status(400).json(asolo);
+        try {
+            let client = await asolo.session;
+            // fetch group list
+            let chats = await client.groupFetchAllParticipating();
+            let groups = Object.values(chats).map((v) => {
+                return {
+                    name: v.subject,
+                    id: v.id,
+                };
+            });
+
+            return res.status(200).json({
+                status: true,
+                data: groups
+            });
+        } catch (e) {
+            return res.status(400).json({ status: false, message: 'Failed to fetch group.' });
+        }
+    }
+
+    async fetchGroupMembers(req, res) {
+        const { id } = req.body;
+        const asolo = await this.asolo(req, res);
+        if (!asolo.status) return res.status(400).json(asolo);
+        try {
+            let client = await asolo.session;
+            // fetch group list
+            let chats = await client.groupFetchAllParticipating();
+            let group = chats[id];
+            if (!group) return res.status(400).json({ status: false, message: 'Group not found.' });
+            let members = Object.values(group.participants).map((v) => {
+                return {
+                    id: v.id
+                };
+            });
+            return res.status(200).json({
+                status: true,
+                data: members
+            });
+        } catch (e) {
+            return res.status(400).json({ status: false, message: 'Failed to fetch group members.' });
+        }
+    }
+
+    async trigerCampaigns(req, res) {
+        const asolo = await this.asolo(req, res);
+        if (!asolo.status) return res.status(400).json(asolo);
+        try {
+            const eventEmitter = require('../../app/lib/Event.js');
+            eventEmitter.emit('campaigns', asolo.dbsession.id);
+            return res.status(200).json({
+                status: true,
+            });
+        } catch (e) {
+            return res.status(400).json({
+                status: false,
+                message: 'Failed to triger campaigns.'
+            });
+        }
+    }
+
+    async getPlugins(req, res) {
+        const { api_key } = req.body;
+        try {
+            let dbsession = await this.findApiKey(api_key);
+            if (!dbsession) return res.status(400).json({ status: false, message: 'Invalid API Key.' });
+
+            return res.status(200).json({
+                status: true,
+                data: {
+                    commands: Array.from(commands.values()),
+                    session_commands: await getSessionCommands(dbsession.id)
+                }
+            });
+        } catch (e) {
+            return res.status(400).json({
+                status: false,
+                message: 'Failed to get plugins.'
+            });
+        }
+    }
+
+    async reloadPlugins(req, res) {
+        try {
+            loadCommands();
+            return res.status(200).json({
+                status: true,
+                message: 'Plugins reloaded.'
+            });
+        } catch (e) {
+            return res.status(400).json({
+                status: false,
+                message: 'Failed to reload plugins.'
+            });
+        }
+    }
+
+    async actPlugin(req, res) {
+        const { api_key } = req.body;
+        try {
+            let dbsession = await this.findApiKey(api_key);
+            if (!dbsession) return res.status(400).json({ status: false, message: 'Invalid API Key.' });
+
+            const { commands_name, status } = req.body;
+            let command = commands.get(commands_name.toLowerCase().replace(/\s/g, ''));
+            if (!command) return res.status(400).json({ status: false, message: 'Invalid command.' });
+
+            if (status == 'inactive') {
+                await actSessionCommands(dbsession.id, 'delete', commands_name.toLowerCase().replace(/\s/g, '')).then((data) => {
+                    if (!data) return res.status(400).json({ status: false, message: 'Failed to activate plugin, because device is not connected.' });
+                    return res.status(200).json({
+                        status: true,
+                    });
+                }).catch(() => {
+                    return res.status(400).json({
+                        status: false,
+                        message: 'Failed to inactive plugin.'
+                    });
+                });
+            } else {
+                await actSessionCommands(dbsession.id, 'add', commands_name.toLowerCase().replace(/\s/g, '')).then((data) => {
+                    if (!data) return res.status(400).json({ status: false, message: 'Failed to activate plugin, because device is not connected.' });
+                    return res.status(200).json({
+                        status: true,
+                    });
+                }).catch(() => {
+                    return res.status(400).json({
+                        status: false,
+                        message: 'Failed to activate plugin.'
+                    });
+                });
+            }
+        } catch (e) {
+            return res.status(400).json({
+                status: false,
+                message: 'Server error.'
+            });
+        }
+    }
+
+    async asolo(req, res, validator = true) {
+        const { api_key } = req.body;
+        try {
+            const socket = req.app.get('socket');
+            if (validator) {
+                const result = validationResult(req);
+                if (!result.isEmpty()) {
+                    return {
+                        status: false,
+                        message: 'Invalid request.',
+                        errors: result.array()
+                    }
+                }
+            }
+            let dbsession = await this.findApiKey(api_key);
+            if (!dbsession) return { status: false, message: 'Invalid API Key.' };
+            if (dbsession.status !== 'CONNECTED') return { status: false, message: 'Device is stopped.' };
+
+            let session = await new SessionConnection(socket).getSession(dbsession.id);
+            if (!session) return { status: false, message: 'Session is stopped.' };
+            return { status: true, session: session, dbsession };
+        } catch (e) {
+            return { status: false, message: 'Something went wrong.' };
+        }
+    }
+
+    async waitForSession(sessionConnection, sessionId, maxAttempts = 10, waitMs = 700) {
+        for (let i = 0; i < maxAttempts; i++) {
+            const session = await sessionConnection.getSession(sessionId);
+            if (session) return session;
+            await new Promise((resolve) => setTimeout(resolve, waitMs));
+        }
+        return null;
+    }
+
+    async webhook(req, res) {
+        try {
+            const workflow = new workflowsDatabase();
+            const workflowJobs = new WorkflowJobsDatabase();
+            const messageTemplate = new messageTemplateDatabase();
+            const getRow = await workflow.table.findOne({ where: { slug: req.params.slug } });
+            if(!getRow) throw new Error('Workflow not found.');
+            const socket = req.app.get('socket');
+
+            if(getRow.status == 'dev') {
+                socket.emit('workflow_callback', {
+                    workflow_id: getRow.id,
+                    body: req.body,
+                    query: req.query,
+                    headers: req.headers
+                });
+                await workflow.table.update({ status: 'prod' }, { where: { id: getRow.id } });
+                return res.status(200).json({ status: true });
+            } else {
+                const msgtemplate = await messageTemplate.table.findOne({ where: { id: getRow.message_template_id } });
+                if(!msgtemplate) throw new Error('Message template not found.');
+                let regex = {};
+                if(typeof getRow.variables == 'string') getRow.variables = JSON.parse(getRow.variables);
+                for (let key in getRow.variables) {
+                    regex[`{${key}}`] = getRow.variables[key]
+                        .split('.')
+                        .reduce((o, k) => (o || {})[k], req);
+                }
+                let message = msgtemplate.message;
+                for (let key in regex) {
+                    message = message.replace(key, regex[key]);
+                }
+                let receiver = regex['{receiver}'];
+                let session = await new SessionConnection(socket).getSession(getRow.session_id);
+                let sessiondb = await this.table.findOne({ where: { id: getRow.session_id } });
+                let client = new Client(session, receiver);
+                if (!await client.isWhatsapp(receiver)) {
+                    // await workflowJobs.table.create({
+                    //     user_id: getRow.user_id,
+                    //     session_id: getRow.session_id,
+                    //     workflow_id: getRow.id,
+                    //     receiver: receiver,
+                    //     message: message,
+                    //     status: 'invalid',
+                    // });
+                    throw new Error('Invalid WhatsApp number.');
+                }
+
+                if(sessiondb.status !== 'CONNECTED') {
+                    await workflowJobs.table.create({
+                        user_id: getRow.user_id,
+                        session_id: getRow.session_id,
+                        workflow_id: getRow.id,
+                        receiver: receiver,
+                        message: message,
+                        status: 'failed',
+                    });
+                    throw new Error('Session is stopped.');
+                }
+
+                await client.sendText(message).then(async () => {
+                    // await workflowJobs.table.create({
+                    //     user_id: getRow.user_id,
+                    //     session_id: getRow.session_id,
+                    //     workflow_id: getRow.id,
+                    //     receiver: receiver,
+                    //     message: message,
+                    //     status: 'sent',
+                    // });
+                }).catch(async () => {
+                    await workflowJobs.table.create({
+                        user_id: getRow.user_id,
+                        session_id: getRow.session_id,
+                        workflow_id: getRow.id,
+                        receiver: receiver,
+                        message: message,
+                        status: 'failed',
+                    });
+                });
+
+                return res.status(200).json({ status: true });
+            }
+
+        } catch (e) {
+            console.error(e);
+            return res.status(400).json({ status: false, message: e?.message || 'Something went wrong.' });
+        }
+    }
+}
+
+module.exports = ApiController;
